@@ -25,6 +25,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include "picoquic_internal.h"
+
+static const uint8_t* iroh_skip_nat_traversal_frame(const uint8_t* bytes, const uint8_t* bytes_max, uint64_t frame_id64);
+static const uint8_t* iroh_deliver_nat_traversal_frame(picoquic_cnx_t* cnx, const uint8_t* bytes_before_type, const uint8_t* bytes, const uint8_t* bytes_max, uint64_t frame_id64);
 #include "tls_api.h"
 
 static const size_t challenge_length = 8;
@@ -6387,6 +6390,45 @@ const uint8_t* picoquic_skip_observed_address_frame(const uint8_t* bytes, const 
     return bytes;
 }
 
+static const uint8_t* iroh_skip_nat_traversal_frame(const uint8_t* bytes, const uint8_t* bytes_max, uint64_t frame_id64)
+{
+    /* This code assumes that the frame type has already been skipped. */
+    if (frame_id64 == 0x3d7f94) {
+        return picoquic_frames_varint_skip(bytes, bytes_max);
+    }
+    if (frame_id64 == 0x3d7f90 || frame_id64 == 0x3d7f92) {
+        if ((bytes = picoquic_frames_varint_skip(bytes, bytes_max)) != NULL && bytes_max - bytes >= 6) {
+            bytes += 6;
+        }
+        else {
+            bytes = NULL;
+        }
+        return bytes;
+    }
+    if (frame_id64 == 0x3d7f91 || frame_id64 == 0x3d7f93) {
+        if ((bytes = picoquic_frames_varint_skip(bytes, bytes_max)) != NULL && bytes_max - bytes >= 18) {
+            bytes += 18;
+        }
+        else {
+            bytes = NULL;
+        }
+        return bytes;
+    }
+    return NULL;
+}
+
+static const uint8_t* iroh_deliver_nat_traversal_frame(picoquic_cnx_t* cnx, const uint8_t* bytes_before_type, const uint8_t* bytes, const uint8_t* bytes_max, uint64_t frame_id64)
+{
+    const uint8_t* bytes_next = iroh_skip_nat_traversal_frame(bytes, bytes_max, frame_id64);
+    if (bytes_next != NULL && cnx->callback_fn != NULL) {
+        if (cnx->callback_fn(cnx, frame_id64, (uint8_t*)bytes_before_type, (size_t)(bytes_next - bytes_before_type),
+            picoquic_callback_iroh_custom_frame, cnx->callback_ctx, NULL) != 0) {
+            bytes_next = NULL;
+        }
+    }
+    return bytes_next;
+}
+
 const uint8_t* picoquic_parse_observed_address_frame(const uint8_t* bytes, const uint8_t* bytes_max,
     uint64_t ftype, uint64_t* sequence, const uint8_t** addr, uint16_t* port)
 {
@@ -6869,6 +6911,14 @@ int picoquic_decode_frames(picoquic_cnx_t* cnx, picoquic_path_t * path_x, const 
                             ack_needed = 1;
                             bytes = picoquic_decode_observed_address_frame(cnx, bytes, bytes_max, path_x, frame_id64);
                             break;
+                        case 0x3d7f90:
+                        case 0x3d7f91:
+                        case 0x3d7f92:
+                        case 0x3d7f93:
+                        case 0x3d7f94:
+                            ack_needed = 1;
+                            bytes = iroh_deliver_nat_traversal_frame(cnx, bytes0, bytes, bytes_max, frame_id64);
+                            break;
                         default:
                             /* Not implemented yet! */
                             picoquic_connection_error(cnx, PICOQUIC_TRANSPORT_PROTOCOL_VIOLATION, frame_id64);
@@ -7182,6 +7232,14 @@ int picoquic_skip_frame(const uint8_t* bytes, size_t bytes_maxsize, size_t* cons
                 case picoquic_frame_type_observed_address_v4:
                 case picoquic_frame_type_observed_address_v6:
                     bytes = picoquic_skip_observed_address_frame(bytes, bytes_max, frame_id64);
+                    *pure_ack = 0;
+                    break;
+                case 0x3d7f90:
+                case 0x3d7f91:
+                case 0x3d7f92:
+                case 0x3d7f93:
+                case 0x3d7f94:
+                    bytes = iroh_skip_nat_traversal_frame(bytes, bytes_max, frame_id64);
                     *pure_ack = 0;
                     break;
                 default:
